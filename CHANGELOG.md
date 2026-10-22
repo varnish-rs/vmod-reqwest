@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: a probe without `.initial` now starts with `.threshold - 1` good probes, like native backends, so the client starts sick until its first good probe (it used to start healthy); an explicit `.initial = 0` is now kept as 0 (#54)
+
 ## 0.1.1 - 2026-09-21
 
 - Added: `client.copy_headers_to_resp()` to copy sideband response headers (e.g. `Set-Cookie`) into `beresp`/`resp`, one line per value (#40)
