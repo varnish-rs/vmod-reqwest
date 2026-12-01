@@ -14,16 +14,26 @@ use super::vcl_client::BgThread;
 /// it is still polling when the backend is freed (`abort()` is asynchronous).
 struct ProbeShared {
     health: Mutex<Health>,
-    avg: Mutex<f64>,
 }
 
 /// The probe history and the time the health it yields last flipped. They sit
 /// under one lock so `probe()` can never pair one health with the timestamp of
 /// another.
+///
+/// `generation` is under that lock too: `reset()` bumps it, and a probe task
+/// can only record results for the generation it was spawned in. `abort()`
+/// doesn't wait for the task, which may be past its last `.await` and about
+/// to record; without the check, that stale result would land on top of the
+/// reset.
 #[derive(Clone, Copy)]
 struct Health {
     bitmap: u64,
     changed: SystemTime,
+    /// average response time of the good probes, and the number of them
+    /// (capped at 4) it is smoothed over
+    avg: f64,
+    avg_rate: f64,
+    generation: u64,
 }
 
 /// What a probe result did to the health.
@@ -31,6 +41,7 @@ struct Recorded {
     bitmap: u64,
     healthy: bool,
     flipped: bool,
+    avg: f64,
 }
 
 impl ProbeShared {
@@ -38,37 +49,63 @@ impl ProbeShared {
         *self.health.lock().expect("health mutex poisoned")
     }
 
-    /// Record a probe result, moving `changed` to `now` if the health flipped.
-    fn record(&self, probe_ok: bool, threshold: u32, window: u32, now: SystemTime) -> Recorded {
+    /// Record a probe result (`Some(response time)` for a good probe, `None`
+    /// for a failed one), moving `changed` to `now` if the health flipped.
+    ///
+    /// Returns `None`, leaving everything untouched, if `reset()` ran since
+    /// `generation` was read: the result belongs to a probe task that was
+    /// aborted, and must not be published.
+    fn record(
+        &self,
+        generation: u64,
+        rtt: Option<f64>,
+        threshold: u32,
+        window: u32,
+        now: SystemTime,
+    ) -> Option<Recorded> {
         let mut health = self.health.lock().expect("health mutex poisoned");
-        let (bitmap, healthy, flipped) = update_health(health.bitmap, threshold, window, probe_ok);
+        if health.generation != generation {
+            return None;
+        }
+        let (bitmap, healthy, flipped) =
+            update_health(health.bitmap, threshold, window, rtt.is_some());
         health.bitmap = bitmap;
         if flipped {
             health.changed = now;
         }
-        Recorded {
+        if let Some(rtt) = rtt {
+            if health.avg_rate < 4.0 {
+                health.avg_rate += 1.0;
+            }
+            health.avg += (rtt - health.avg) / health.avg_rate;
+        }
+        Some(Recorded {
             bitmap,
             healthy,
             flipped,
-        }
+            avg: health.avg,
+        })
     }
 
     /// Forget the probe history and start over from `spec.initial` good
     /// probes, like `vbp_reset()` does for native backends when they are
     /// created and on every warm/cold transition. `changed` moves to `now`
     /// if that flips the health.
+    ///
+    /// This starts a new generation: a probe task spawned before the reset
+    /// can no longer record anything (see `record()`).
     fn reset(&self, spec: &Probe, now: SystemTime) {
         let bitmap = initial_bitmap(spec.initial);
+        let mut health = self.health.lock().expect("health mutex poisoned");
+        if is_healthy(health.bitmap, spec.window, spec.threshold)
+            != is_healthy(bitmap, spec.window, spec.threshold)
         {
-            let mut health = self.health.lock().expect("health mutex poisoned");
-            if is_healthy(health.bitmap, spec.window, spec.threshold)
-                != is_healthy(bitmap, spec.window, spec.threshold)
-            {
-                health.changed = now;
-            }
-            health.bitmap = bitmap;
+            health.changed = now;
         }
-        *self.avg.lock().expect("avg mutex poisoned") = 0_f64;
+        health.bitmap = bitmap;
+        health.avg = 0_f64;
+        health.avg_rate = 0_f64;
+        health.generation += 1;
     }
 }
 
@@ -291,7 +328,7 @@ impl<'a> VclBackend<BackendResp> for VCLBackend {
             vsb.write(&state).expect("vsb buffer full");
             return;
         };
-        let bitmap = shared.health().bitmap;
+        let Health { bitmap, avg, .. } = shared.health();
         let window = *window;
         let threshold = *threshold;
         let mut s = format!(
@@ -303,7 +340,7 @@ impl<'a> VclBackend<BackendResp> for VCLBackend {
             good_probes(bitmap, window),
             threshold,
             window,
-            shared.avg.lock().expect("avg mutex poisoned")
+            avg
         );
         for i in 0..64 {
             s += if bitmap.wrapping_shr(63 - i) & 1 == 1 {
@@ -423,27 +460,21 @@ where
     let url = probe_state.url.clone();
     let shared = Arc::clone(&probe_state.shared);
     let client = probe_state.client.clone();
+    // `event()` resets before it spawns, so this is the generation the task
+    // belongs to
+    let generation = shared.health().generation;
     rt.spawn(async move {
-        let avg = &shared.avg;
-        let mut avg_rate = 0_f64;
         loop {
             let msg;
-            let mut time = 0_f64;
             let start = Instant::now();
-            let new_bit = match client.get(url.clone()).send().await {
+            let rtt = match client.get(url.clone()).send().await {
                 Err(e) => {
                     msg = format!("Error: {e}");
-                    false
+                    None
                 }
                 Ok(resp) if u32::from(resp.status().as_u16()) == spec.exp_status => {
                     msg = format!("Success: {}", resp.status().as_u16());
-                    if avg_rate < 4.0 {
-                        avg_rate += 1.0;
-                    }
-                    time = start.elapsed().as_secs_f64();
-                    let mut avg = avg.lock().expect("avg mutex poisoned");
-                    *avg += (time - *avg) / avg_rate;
-                    true
+                    Some(start.elapsed().as_secs_f64())
                 }
                 Ok(resp) => {
                     msg = format!(
@@ -451,12 +482,22 @@ where
                         spec.exp_status,
                         resp.status().as_u16()
                     );
-                    false
+                    None
                 }
             };
             // Publish the new state before logging it, so that whoever waits
             // on the BackendHealth line observes the matching health.
-            let recorded = shared.record(new_bit, spec.threshold, spec.window, SystemTime::now());
+            let Some(recorded) = shared.record(
+                generation,
+                rtt,
+                spec.threshold,
+                spec.window,
+                SystemTime::now(),
+            ) else {
+                // the probe was reset under us: this task was aborted, and
+                // its result is nobody's business anymore
+                return;
+            };
             log_health(format!(
                 "{} {} {} {} {} {} {} {} {} {}",
                 name,
@@ -466,8 +507,8 @@ where
                 good_probes(recorded.bitmap, spec.window),
                 spec.threshold,
                 spec.window,
-                time,
-                *avg.lock().expect("avg mutex poisoned"),
+                rtt.unwrap_or(0_f64),
+                recorded.avg,
                 msg
             ));
             tokio::time::sleep(spec.interval).await;
@@ -539,8 +580,10 @@ pub fn build_probe_state(
             health: Mutex::new(Health {
                 bitmap,
                 changed: SystemTime::now(),
+                avg: 0_f64,
+                avg_rate: 0_f64,
+                generation: 0,
             }),
-            avg: Mutex::new(0_f64),
         }),
         join_handle: Mutex::new(None),
         url,
@@ -658,8 +701,10 @@ mod tests {
             health: Mutex::new(Health {
                 bitmap: 0,
                 changed: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+                avg: 0_f64,
+                avg_rate: 0_f64,
+                generation: 0,
             }),
-            avg: Mutex::new(0_f64),
         });
         let done = Arc::new(AtomicBool::new(false));
         // make the writer wait for the reader, so their loops overlap
@@ -692,7 +737,7 @@ mod tests {
         for i in 0..200_000_u64 {
             let ok = i % 2 == 0;
             let now = SystemTime::UNIX_EPOCH + Duration::from_secs(2 * i + u64::from(!ok));
-            let recorded = shared.record(ok, 1, 1, now);
+            let recorded = shared.record(0, ok.then_some(0.0), 1, 1, now).unwrap();
             assert!(recorded.flipped);
             assert_eq!(recorded.healthy, ok);
         }
@@ -747,16 +792,58 @@ mod tests {
         *shared.health.lock().unwrap() = Health {
             bitmap: 0,
             changed: t0,
+            avg: 1.5,
+            avg_rate: 4.0,
+            generation: 0,
         };
-        *shared.avg.lock().unwrap() = 1.5;
 
         shared.reset(&state.spec, t1);
         assert_eq!(shared.health().bitmap, 0b111);
         assert_eq!(changed(), t1);
-        assert_eq!(shared.avg.lock().unwrap().to_bits(), 0_f64.to_bits());
+        assert_eq!(shared.health().avg.to_bits(), 0_f64.to_bits());
+        assert_eq!(shared.health().avg_rate.to_bits(), 0_f64.to_bits());
 
         // already healthy: no flip, `changed` stays
         shared.reset(&state.spec, t2);
         assert_eq!(changed(), t1);
+    }
+
+    // `abort()` doesn't wait for the probe task: one that is past its last
+    // `.await` when Warm/Cold resets the probe still gets to record its
+    // result. It must not land on top of the reset.
+    #[test]
+    fn stale_probe_result_is_dropped_after_reset() {
+        let state = build_probe_state(seeded_probe(), None, reqwest::ClientBuilder::new()).unwrap();
+        let shared = &state.shared;
+        let t0 = SystemTime::UNIX_EPOCH;
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t0 + Duration::from_secs(2);
+
+        // what the task reads when it is spawned
+        let generation = shared.health().generation;
+        let recorded = shared.record(generation, Some(0.5), 3, 8, t0).unwrap();
+        assert_eq!(recorded.bitmap, 0b1111);
+        assert_eq!(recorded.avg.to_bits(), 0.5_f64.to_bits());
+
+        // Cold: the task is aborted, and the probe reset
+        shared.reset(&state.spec, t1);
+        let after_reset = shared.health();
+        assert_eq!(after_reset.bitmap, 0b111);
+        assert_ne!(after_reset.generation, generation);
+
+        // neither a failed nor a good stale result changes anything
+        assert!(shared.record(generation, None, 3, 8, t2).is_none());
+        assert!(shared.record(generation, Some(1.5), 3, 8, t2).is_none());
+        let health = shared.health();
+        assert_eq!(health.bitmap, 0b111);
+        assert_eq!(health.changed, after_reset.changed);
+        assert_eq!(health.avg.to_bits(), 0_f64.to_bits());
+        assert_eq!(health.avg_rate.to_bits(), 0_f64.to_bits());
+
+        // the task spawned by the next Warm records normally
+        let recorded = shared
+            .record(after_reset.generation, None, 3, 8, t2)
+            .unwrap();
+        assert_eq!(recorded.bitmap, 0b1110);
     }
 }
