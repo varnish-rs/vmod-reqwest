@@ -573,15 +573,13 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut buf = [0_u8; 4096];
-                let _ = stream.read(&mut buf);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
-            }
+        // the interval is 60s, so there is exactly one probe to answer
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         });
 
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -595,7 +593,9 @@ mod tests {
             initial: 1,
         };
         let state = build_probe_state(probe, None, reqwest::ClientBuilder::new()).unwrap();
-        let created = state.shared.health().changed;
+        // a creation time no clock can give, so `changed` must differ from it
+        // once the flip is recorded, even if the wall clock steps back
+        state.shared.health.lock().unwrap().changed = SystemTime::UNIX_EPOCH;
         let shared = Arc::clone(&state.shared);
         let (tx, rx) = mpsc::channel();
         let handle = spawn_probe(rt.handle(), &state, "test".to_string(), move |msg| {
@@ -604,9 +604,10 @@ mod tests {
         });
         let (msg, bitmap, changed) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         handle.abort();
+        server.join().unwrap();
         assert!(msg.starts_with("test Went healthy "), "{msg}");
         assert_eq!(bitmap, 0b11);
-        assert!(changed > created);
+        assert_ne!(changed, SystemTime::UNIX_EPOCH);
     }
 
     // Readers racing a flapping probe must always get a health and the time
