@@ -26,27 +26,31 @@ struct Health {
     changed: SystemTime,
 }
 
+/// What a probe result did to the health.
+struct Recorded {
+    bitmap: u64,
+    healthy: bool,
+    flipped: bool,
+}
+
 impl ProbeShared {
     fn health(&self) -> Health {
         *self.health.lock().expect("health mutex poisoned")
     }
 
     /// Record a probe result, moving `changed` to `now` if the health flipped.
-    /// Returns the new bitmap, health, and whether it flipped.
-    fn record(
-        &self,
-        probe_ok: bool,
-        threshold: u32,
-        window: u32,
-        now: SystemTime,
-    ) -> (u64, bool, bool) {
+    fn record(&self, probe_ok: bool, threshold: u32, window: u32, now: SystemTime) -> Recorded {
         let mut health = self.health.lock().expect("health mutex poisoned");
-        let (bitmap, healthy, changed) = update_health(health.bitmap, threshold, window, probe_ok);
+        let (bitmap, healthy, flipped) = update_health(health.bitmap, threshold, window, probe_ok);
         health.bitmap = bitmap;
-        if changed {
+        if flipped {
             health.changed = now;
         }
-        (bitmap, healthy, changed)
+        Recorded {
+            bitmap,
+            healthy,
+            flipped,
+        }
     }
 }
 
@@ -409,7 +413,7 @@ where
                         avg_rate += 1.0;
                     }
                     time = start.elapsed().as_secs_f64();
-                    let mut avg = avg.lock().unwrap();
+                    let mut avg = avg.lock().expect("avg mutex poisoned");
                     *avg += (time - *avg) / avg_rate;
                     true
                 }
@@ -424,19 +428,18 @@ where
             };
             // Publish the new state before logging it, so that whoever waits
             // on the BackendHealth line observes the matching health.
-            let (bitmap, healthy, changed) =
-                shared.record(new_bit, spec.threshold, spec.window, SystemTime::now());
+            let recorded = shared.record(new_bit, spec.threshold, spec.window, SystemTime::now());
             log_health(format!(
                 "{} {} {} {} {} {} {} {} {} {}",
                 name,
-                if changed { "Went" } else { "Still" },
-                if healthy { "healthy" } else { "sick" },
+                if recorded.flipped { "Went" } else { "Still" },
+                if recorded.healthy { "healthy" } else { "sick" },
                 "UNIMPLEMENTED",
-                good_probes(bitmap, spec.window),
+                good_probes(recorded.bitmap, spec.window),
                 spec.threshold,
                 spec.window,
                 time,
-                *avg.lock().unwrap(),
+                *avg.lock().expect("avg mutex poisoned"),
                 msg
             ));
             tokio::time::sleep(spec.interval).await;
@@ -653,9 +656,9 @@ mod tests {
         for i in 0..200_000_u64 {
             let ok = i % 2 == 0;
             let now = SystemTime::UNIX_EPOCH + Duration::from_secs(2 * i + u64::from(!ok));
-            let (_, healthy, changed) = shared.record(ok, 1, 1, now);
-            assert!(changed);
-            assert_eq!(healthy, ok);
+            let recorded = shared.record(ok, 1, 1, now);
+            assert!(recorded.flipped);
+            assert_eq!(recorded.healthy, ok);
         }
         done.store(true, Ordering::Relaxed);
         assert!(reader.join().unwrap() > 0);
