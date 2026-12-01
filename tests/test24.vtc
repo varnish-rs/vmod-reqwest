@@ -1,0 +1,95 @@
+varnishtest "probe defaults match native backends"
+
+# With .initial unset, a probe starts with .threshold - 1 good probes, so
+# both a native backend and a reqwest client start sick, and stay sick
+# after a failed probe. VCC encodes an unset .initial as ~0U, which
+# reqwest used to clamp to .threshold, making the client start healthy
+# (and stay healthy after a failed probe).
+#
+# An explicit .initial = 0 is not "unset": both start with no good probe.
+#
+# The bitmap is seeded when the client is created, so the pair without
+# .initial is already sick in vcl_init. (The other pair isn't checked
+# there: the client would be sick with the old defaults too.)
+
+server s1 -repeat 4 {
+    rxreq
+    txresp -status 500
+} -start
+
+varnish v1 -vcl {
+    import reqwest from "${vmod}";
+    import std;
+
+    probe p1 {
+        .url = "/";
+        .interval = 60s;
+    }
+
+    backend be {
+        .host = "${s1_addr}";
+        .port = "${s1_port}";
+        .probe = p1;
+    }
+
+    probe p0 {
+        .url = "/";
+        .interval = 60s;
+        .initial = 0;
+    }
+
+    backend be0 {
+        .host = "${s1_addr}";
+        .port = "${s1_port}";
+        .probe = p0;
+    }
+
+    sub vcl_init {
+        new client = reqwest.client(
+            base_url = "http://${s1_addr}:${s1_port}",
+            probe = p1);
+        new client0 = reqwest.client(
+            base_url = "http://${s1_addr}:${s1_port}",
+            probe = p0);
+        if (std.healthy(be)) {
+            return (fail("native backend should be sick"));
+        }
+        if (std.healthy(client.backend())) {
+            return (fail("reqwest client should be sick"));
+        }
+    }
+
+    sub vcl_recv {
+        # be0 must be referenced
+        if (req.url == "/0") {
+            set req.backend_hint = be0;
+        }
+    }
+} -start
+
+# the first probe of each fails, which leaves the 2 initial good probes:
+# 2/8, below the default threshold of 3
+logexpect l1 -v v1 -g raw -d 1 -i Backend_health {
+    expect * 0 Backend_health "^be .* \"HTTP/1.1 500 OK\"$"
+} -run
+
+logexpect l2 -v v1 -g raw -d 1 -i Backend_health {
+    expect * 0 Backend_health "^client .* got 500$"
+} -run
+
+varnish v1 -cliexpect "vcl1.be +probe +2/8 +sick" backend.list
+varnish v1 -cliexpect "vcl1.client +probe +2/8 +sick" backend.list
+
+# with an explicit .initial = 0, the failed probe leaves nothing: 0/8
+logexpect l3 -v v1 -g raw -d 1 -i Backend_health {
+    expect * 0 Backend_health "^be0 .* \"HTTP/1.1 500 OK\"$"
+} -run
+
+logexpect l4 -v v1 -g raw -d 1 -i Backend_health {
+    expect * 0 Backend_health "^client0 .* got 500$"
+} -run
+
+varnish v1 -cliexpect "vcl1.be0 +probe +0/8 +sick" backend.list
+varnish v1 -cliexpect "vcl1.client0 +probe +0/8 +sick" backend.list
+
+varnish v1 -expect MGT.child_panic == 0
