@@ -565,7 +565,7 @@ mod tests {
     }
 
     // The flip to healthy must be logged as "Went healthy", with the new
-    // state already visible and `changed` moved forward.
+    // state already visible and `changed` updated.
     #[test]
     fn probe_flip_is_published_before_logging() {
         use std::io::{Read, Write};
@@ -592,7 +592,9 @@ mod tests {
             threshold: 2,
             initial: 1,
         };
-        let state = build_probe_state(probe, None, reqwest::ClientBuilder::new()).unwrap();
+        // no_proxy: the probe must hit the listener whatever the environment
+        let builder = reqwest::ClientBuilder::new().no_proxy();
+        let state = build_probe_state(probe, None, builder).unwrap();
         // a creation time no clock can give, so `changed` must differ from it
         // once the flip is recorded, even if the wall clock steps back
         state.shared.health.lock().unwrap().changed = SystemTime::UNIX_EPOCH;
@@ -604,10 +606,12 @@ mod tests {
         });
         let (msg, bitmap, changed) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         handle.abort();
-        server.join().unwrap();
+        // check the line first: if the probe failed without reaching the
+        // server, joining it would block on accept() forever
         assert!(msg.starts_with("test Went healthy "), "{msg}");
         assert_eq!(bitmap, 0b11);
         assert_ne!(changed, SystemTime::UNIX_EPOCH);
+        server.join().unwrap();
     }
 
     // Readers racing a flapping probe must always get a health and the time
