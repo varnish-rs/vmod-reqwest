@@ -66,11 +66,13 @@ client c1 {
 } -run
 
 logexpect l2 -v v1 -g raw {
-	expect * 0 Backend_health "^client Went sick .* Error: expected 200 status, got 404$"
+	expect * 0 Backend_health "^client Went sick .* Error"
 } -start
 
 # restart s1 on the same port, failing every probe: two failures take
-# the backend from 4/4 to 2/4
+# the backend from 4/4 to 2/4 (a probe landing while the port is closed
+# fails with a connection error rather than a 404, hence the loose
+# "Error" in l2)
 server s1 -break
 server s1 -listen "${s1_sock}" {
 	loop 100 {

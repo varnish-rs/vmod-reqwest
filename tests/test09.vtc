@@ -39,10 +39,12 @@ logexpect l1 -v v1 -g raw -d 1 {
 
 logexpect l1 -wait
 
+# the backends are the only object of the CLI's JSON array, pick it by
+# type rather than by position
 shell {
 	set -e
 	varnishadm -n ${v1_name} backend.list -j -p | jq -e '
-		.[3]["vcl1.client"] |
+		(map(objects) | first)["vcl1.client"] |
 		.admin_health == "probe" and
 		.probe_message[0] >= 3 and
 		.probe_message[1] == 4 and
@@ -54,10 +56,10 @@ shell {
 		.probe_details.threshold == 3 and
 		.probe_details.initial == 1'
 	varnishadm -n ${v1_name} backend.list -j -p | jq -e '
-		.[3]["vcl1.client2"] |
+		(map(objects) | first)["vcl1.client2"] |
 		.admin_health == "healthy" and .probe_message == []'
 	varnishadm -n ${v1_name} backend.list -j | jq -e '
-		.[3] | keys == ["vcl1.client", "vcl1.client2"] and
+		(map(objects) | first) | keys == ["vcl1.client", "vcl1.client2"] and
 		(map(has("probe_details")) | any | not)'
 }
 
