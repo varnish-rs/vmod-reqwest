@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed: a backend fetch no longer panics the child when `bereq.url`, `bereq.method` or `bereq.http.host` isn't valid UTF-8: invalid bytes in the URL are percent-encoded, an invalid Host or method fails the fetch (#52)
 - Fixed: a probe's `.initial` good probes now count as soon as the client is created, and again after each warm/cold transition, like for native backends; a client with `.initial` >= `.threshold` used to be sick until the VCL was warm (#53)
 - Fixed: a probe without `.initial` now starts with `.threshold - 1` good probes, like native backends, so the client starts sick until its first good probe (it used to start healthy); an explicit `.initial = 0` is now kept as 0 (#54)
 

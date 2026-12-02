@@ -28,6 +28,8 @@ Create a `client` object that can be used both for backend requests and in-vcl r
 - otherwise, if `bereq.url`, doesn't start with a `/`, use it as-is
 - otherwise, the URL is `http(s)://` + `bereq.http.host` + `bereq.url`, using `https` to decide on the scheme (will fail if there's no bereq.http.host)
 
+`bereq.url` doesn't have to be valid UTF-8, but the URL sent to the backend does: each byte of an invalid UTF-8 sequence is percent-encoded (e.g. a raw `0xFF` byte is sent as `%FF`), the rest of the URL, including existing `%` escapes, is sent unchanged. Unlike a native backend, the backend therefore can't tell a raw byte from its percent-encoded form. A `bereq.http.host` that isn't valid UTF-8 can't be used to build the URL and fails the fetch, and so does a `bereq.method` that isn't a valid HTTP token. Response headers that aren't valid UTF-8 also fail the fetch.
+
 `base_url` and `https` are mutually exclusive and can't be specified together.
 
 * `STRING base_url` (optional):
