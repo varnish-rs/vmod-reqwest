@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::{Client, Url};
-use varnish::vcl::{Backend, BodyState, StrOrBytes, VclBackend, VclResponse};
 use varnish::vcl::{
-    Buffer, Ctx, Event, LogTag, Probe, Request as ProbeRequest, VclError, VclResult, log,
+    Backend, BodyState, Buffer, Ctx, Event, LogTag, Probe, Request as ProbeRequest, StrOrBytes,
+    VclBackend, VclError, VclResponse, VclResult, log,
 };
 
 use super::vcl_client::BgThread;
@@ -166,7 +166,7 @@ impl<'a> VclBackend<BackendResp> for VCLBackend {
 
         let bereq = ctx.http_bereq.as_ref().unwrap();
 
-        let sob = bereq.url().unwrap();
+        let sob = bereq.url().expect("bereq.url is always set during a fetch");
         let bereq_url = url_bytes_to_string(sob.as_ref());
 
         let url = if let Some(base_url) = &self.base_url {
@@ -175,6 +175,9 @@ impl<'a> VclBackend<BackendResp> for VCLBackend {
         } else if bereq_url.starts_with('/') {
             // otherwise, if bereq.url looks like a path, try to find a host to build a full URL
             if let Some(host) = bereq.header("host") {
+                // Only checked here: with a base_url, the Host header doesn't
+                // take part in the URL and is forwarded below as raw bytes,
+                // like every other header
                 let StrOrBytes::Utf8(host_str) = host else {
                     return Err("bereq.http.host isn't valid UTF-8".into());
                 };
@@ -192,7 +195,10 @@ impl<'a> VclBackend<BackendResp> for VCLBackend {
             bereq_url.into_owned()
         };
 
-        let method = reqwest::Method::from_bytes(bereq.method().unwrap().as_ref())
+        let method = bereq
+            .method()
+            .expect("bereq.method is always set during a fetch");
+        let method = reqwest::Method::from_bytes(method.as_ref())
             .map_err(|e| VclError::new(e.to_string()))?;
         let headers: Vec<(String, Vec<u8>)> = bereq
             .into_iter()
@@ -214,26 +220,24 @@ impl<'a> VclBackend<BackendResp> for VCLBackend {
         if let Some(body) = body {
             rb = rb.body(body);
         }
-        let resp = rb
-            .send()
-            .map_err(|e| <String as Into<VclError>>::into(e.to_string()))?;
+        let resp = rb.send().map_err(|e| VclError::new(e.to_string()))?;
 
         let beresp = ctx.http_beresp.as_mut().unwrap();
         beresp.set_status(resp.status().as_u16());
         beresp.set_proto("HTTP/1.1")?;
+        // TODO: a value with obs-text fails the fetch, as set_header() only
+        // takes UTF-8 (https://github.com/varnish-rs/varnish-rs/issues/342)
         for (k, v) in resp.headers() {
             beresp.set_header(
                 k.as_str(),
-                v.to_str()
-                    .map_err(|e| <String as Into<VclError>>::into(e.to_string()))?,
+                v.to_str().map_err(|e| VclError::new(e.to_string()))?,
             )?;
         }
         let content_length = resp
             .content_length()
             .map(|s| {
-                usize::try_from(s).map_err(|e| {
-                    <String as Into<VclError>>::into(format!("invalid content-length ({s}): {e}"))
-                })
+                usize::try_from(s)
+                    .map_err(|e| VclError::new(format!("invalid content-length ({s}): {e}")))
             })
             .transpose()?;
         Ok(Some(BackendResp {
@@ -633,6 +637,8 @@ mod tests {
             Cow::Borrowed("/\u{e9}\u{20ac}")
         ));
         assert!(matches!(url_bytes_to_string(b""), Cow::Borrowed("")));
+        // an invalid byte right at the start (empty first valid run)
+        assert_eq!(url_bytes_to_string(b"\xff/a"), "%FF/a");
         // a lone invalid byte
         assert_eq!(url_bytes_to_string(b"/\xff"), "/%FF");
         // a truncated sequence: every byte is encoded, the rest is kept

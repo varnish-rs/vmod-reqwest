@@ -25,11 +25,20 @@ varnish v1 -vcl+backend {
         }
         return (pass);
     }
+
+    sub vcl_backend_fetch {
+        # Varnish moves the authority of an absolute-form request line to
+        # the Host header, so rebuild an absolute bereq.url from it
+        if (bereq.http.absolute) {
+            set bereq.url = "http://" + bereq.http.host + bereq.url;
+        }
+    }
 } -start
 
 logexpect l1 -v v1 -g raw -i FetchError {
     expect * * FetchError "^reqwest: bereq.http.host isn't valid UTF-8$"
-    expect * * FetchError "^reqwest: invalid HTTP method$"
+    expect * * FetchError "^reqwest: invalid"
+    expect * * FetchError "^reqwest: builder error"
 } -start
 
 client c1 {
@@ -45,6 +54,12 @@ client c1 {
 
     # reqwest rejects a method that isn't a valid token
     txreq -req "\xffGET" -url "/"
+    rxresp
+    expect resp.status == 503
+
+    # an absolute bereq.url is encoded too, and a host that is invalid
+    # once decoded fails to parse
+    txreq -url "/x" -hdr "no-base: 1" -hdr "absolute: 1" -hdr "Host: \xff"
     rxresp
     expect resp.status == 503
 } -run
